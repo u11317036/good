@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="zh-Hant" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>03-02 顏色追蹤</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600&display=swap" rel="stylesheet" />
+    <style>body { font-family: Inter, sans-serif; }</style>
+  </head>
+  <body class="min-h-screen bg-slate-950 p-6 text-slate-100">
+    <div
+      id="musicState"
+      class="fixed left-4 top-4 rounded-lg border border-slate-700 bg-slate-900/80 px-3 py-2 text-xs text-slate-200 shadow"
+    >
+      暫停
+    </div>
+    <a class="text-cyan-400 hover:text-lime-400" href="index.html">← 返回課程表</a>
+    <div class="mx-auto mt-6 max-w-3xl">
+      <h1 class="mb-4 text-xl font-semibold">練習 03-02｜ROI 顏色追蹤</h1>
+      <p class="mb-2 text-sm text-slate-400">
+        目標色：亮藍、黃色、綠色、紅色。感應框為畫面中央約 90% 區域。偵測到紅色「出現」時會播放
+        <code class="text-cyan-300">data/music.mp3</code>，再次偵測到紅色出現時停止。
+      </p>
+      <audio id="music" src="data/music.mp3" preload="auto" loop></audio>
+      <button id="start" class="mb-4 rounded-xl border border-cyan-400/50 bg-cyan-500/10 px-4 py-2 text-sm text-cyan-200">
+        開啟攝影機
+      </button>
+      <div class="relative inline-block">
+        <video id="video" class="hidden" playsinline muted></video>
+        <canvas id="canvas" class="max-h-[70vh] rounded-lg border border-cyan-500/30 bg-black"></canvas>
+      </div>
+      <div class="mt-4">
+        <div class="mb-1 flex items-center justify-between text-xs text-slate-400">
+          <span>音量控制（放黃色在下方滑軌區域）</span>
+          <span id="volumeValue" class="font-mono">50%</span>
+        </div>
+        <div
+          id="volumeTrack"
+          class="relative h-4 w-full overflow-hidden rounded-lg border border-slate-700 bg-slate-900/60"
+        >
+          <div id="volumeFill" class="absolute inset-y-0 left-0 w-0 bg-yellow-400/70"></div>
+          <div
+            id="volumeKnob"
+            class="absolute top-1/2 h-4 w-4 -translate-x-1/2 -translate-y-1/2 rounded-full bg-yellow-300 shadow"
+            style="left: 0%"
+          ></div>
+        </div>
+        <div class="mt-1 flex justify-between text-[11px] text-slate-500">
+          <span>0</span>
+          <span>靜音</span>
+          <span>100%</span>
+        </div>
+      </div>
+      <p id="status" class="mt-4 rounded-lg border border-slate-700 bg-slate-900/80 p-3 text-sm text-slate-300">
+        尚未開始追蹤
+      </p>
+    </div>
+    <script>
+      const TARGETS = [
+        { name: "亮藍", rgb: { r: 30, g: 180, b: 255 }, ui: "cyan" },
+        { name: "黃色", rgb: { r: 245, g: 220, b: 60 }, ui: "yellow" },
+        { name: "綠色", rgb: { r: 80, g: 210, b: 90 }, ui: "green" },
+        { name: "紅色", rgb: { r: 230, g: 70, b: 70 }, ui: "red" },
+      ];
+      const DIST_MAX = 50;
+      /** 感應框：距離畫面邊緣的比例（愈小框愈大） */
+      const ROI_MARGIN = 0.05;
+      const video = document.getElementById("video");
+      const canvas = document.getElementById("canvas");
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      const statusEl = document.getElementById("status");
+      const musicEl = document.getElementById("music");
+      const musicStateEl = document.getElementById("musicState");
+      const volumeValueEl = document.getElementById("volumeValue");
+      const volumeTrackEl = document.getElementById("volumeTrack");
+      const volumeFillEl = document.getElementById("volumeFill");
+      const volumeKnobEl = document.getElementById("volumeKnob");
+      let prevRedSeen = false;
+
+      /** 與原本小 ROI 相近比例（約萬分之 4 的像素需符合目標色群） */
+      function minMatchForRoi(rw, rh) {
+        return Math.max(120, Math.floor(rw * rh * 0.0004));
+      }
+
+      function clamp01(x) {
+        return Math.max(0, Math.min(1, x));
+      }
+
+      function setVolume(v) {
+        const vol = clamp01(v);
+        musicEl.volume = vol;
+        const pct = Math.round(vol * 100);
+        volumeValueEl.textContent = `${pct}%`;
+        volumeFillEl.style.width = `${pct}%`;
+        volumeKnobEl.style.left = `${pct}%`;
+      }
+
+      // 初始化音量 UI
+      setVolume(0.5);
+
+      function syncMusicStateUI() {
+        musicStateEl.textContent = musicEl.paused ? "暫停" : "播放";
+      }
+      syncMusicStateUI();
+      musicEl.addEventListener("play", () => syncMusicStateUI());
+      musicEl.addEventListener("pause", () => syncMusicStateUI());
+
+      function euclidean(a, b) {
+        return Math.sqrt(
+          (a.r - b.r) ** 2 + (a.g - b.g) ** 2 + (a.b - b.b) ** 2
+        );
+      }
+
+      function nearestTarget(rgb) {
+        let best = TARGETS[0];
+        let minDist = euclidean(rgb, TARGETS[0].rgb);
+        for (let i = 1; i < TARGETS.length; i++) {
+          const t = TARGETS[i];
+          const d = euclidean(rgb, t.rgb);
+          if (d < minDist) {
+            minDist = d;
+            best = t;
+          }
+        }
+        return { target: best, dist: minDist };
+      }
+
+      function loop() {
+        if (video.videoWidth) {
+          ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+          const rx = Math.floor(canvas.width * ROI_MARGIN);
+          const ry = Math.floor(canvas.height * ROI_MARGIN);
+          const rw = Math.floor(canvas.width * (1 - 2 * ROI_MARGIN));
+          const rh = Math.floor(canvas.height * (1 - 2 * ROI_MARGIN));
+          ctx.strokeStyle = "rgba(34, 211, 238, 0.9)";
+          ctx.lineWidth = 3;
+          ctx.strokeRect(rx, ry, rw, rh);
+
+          const img = ctx.getImageData(rx, ry, rw, rh);
+          const d = img.data;
+          let sr = 0,
+            sg = 0,
+            sb = 0,
+            n = 0;
+          let mx = 0,
+            my = 0,
+            matchCount = 0;
+          let minX = rw,
+            minY = rh,
+            maxX = 0,
+            maxY = 0;
+          const colorCount = { 亮藍: 0, 黃色: 0, 綠色: 0, 紅色: 0 };
+          for (let py = 0; py < rh; py++) {
+            for (let px = 0; px < rw; px++) {
+              const idx = (py * rw + px) * 4;
+              const r = d[idx];
+              const g = d[idx + 1];
+              const b = d[idx + 2];
+              sr += r;
+              sg += g;
+              sb += b;
+              n++;
+
+              const nearest = nearestTarget({ r, g, b });
+              if (nearest.dist < DIST_MAX) {
+                mx += px;
+                my += py;
+                matchCount++;
+                colorCount[nearest.target.name]++;
+                minX = Math.min(minX, px);
+                minY = Math.min(minY, py);
+                maxX = Math.max(maxX, px);
+                maxY = Math.max(maxY, py);
+              }
+            }
+          }
+
+          const avg = { r: sr / n, g: sg / n, b: sb / n };
+          const minMatch = minMatchForRoi(rw, rh);
+          const ok = matchCount > minMatch;
+          const trackedName = Object.keys(colorCount).reduce((a, b) =>
+            colorCount[a] >= colorCount[b] ? a : b
+          );
+          const trackedTarget = TARGETS.find((t) => t.name === trackedName) || TARGETS[0];
+          const dist = euclidean(avg, trackedTarget.rgb);
+
+          const redStrong =
+            ok && colorCount["紅色"] > minMatch * 0.4;
+          if (redStrong && !prevRedSeen) {
+            if (musicEl.paused) {
+              musicEl.play().catch(() => {});
+            } else {
+              musicEl.pause();
+              musicEl.currentTime = 0;
+            }
+          }
+          prevRedSeen = redStrong;
+
+          if (ok) {
+            const cx = rx + mx / matchCount;
+            const cy = ry + my / matchCount;
+            const boxW = maxX - minX + 1;
+            const boxH = maxY - minY + 1;
+            const radius = Math.max(8, Math.min(28, Math.max(boxW, boxH) * 0.2));
+
+            ctx.beginPath();
+            ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(132, 204, 22, 0.55)";
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "rgba(163, 230, 53, 0.95)";
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(cx - 12, cy);
+            ctx.lineTo(cx + 12, cy);
+            ctx.moveTo(cx, cy - 12);
+            ctx.lineTo(cx, cy + 12);
+            ctx.strokeStyle = "rgba(217, 249, 157, 0.95)";
+            ctx.lineWidth = 2;
+            ctx.stroke();
+          }
+
+          // 音量控制：偵測「下方滑軌區域」中的黃色，黃色往右 -> 音量變大
+          const SLIDER_BAND = 0.18; // 視覺下方區塊高度比例
+          const sliderRy = Math.floor(canvas.height * (1 - SLIDER_BAND));
+          const sliderRh = Math.floor(canvas.height * SLIDER_BAND);
+          const sliderRx = 0;
+          const sliderRw = canvas.width;
+
+          // 畫出滑軌偵測區（讓你對照把黃色放在哪）
+          ctx.fillStyle = "rgba(250, 204, 21, 0.06)";
+          ctx.fillRect(sliderRx, sliderRy, sliderRw, sliderRh);
+          ctx.strokeStyle = "rgba(250, 204, 21, 0.35)";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(sliderRx, sliderRy, sliderRw, sliderRh);
+
+          const imgY = ctx.getImageData(sliderRx, sliderRy, sliderRw, sliderRh);
+          const dY = imgY.data;
+          let ySumX = 0;
+          let yCount = 0;
+          const SLIDER_STEP = 2;
+          for (let py = 0; py < sliderRh; py += SLIDER_STEP) {
+            for (let px = 0; px < sliderRw; px += SLIDER_STEP) {
+              const idx = (py * sliderRw + px) * 4;
+              const r = dY[idx];
+              const g = dY[idx + 1];
+              const b = dY[idx + 2];
+
+              const nearest = nearestTarget({ r, g, b });
+              if (nearest.target.name === "黃色" && nearest.dist < DIST_MAX) {
+                ySumX += px;
+                yCount++;
+              }
+            }
+          }
+
+          const minYellowMatch = Math.max(
+            80,
+            Math.floor((sliderRw * sliderRh * 0.0002) / (SLIDER_STEP * SLIDER_STEP))
+          );
+          if (yCount > minYellowMatch) {
+            const cx = ySumX / yCount;
+            setVolume(cx / sliderRw);
+
+            // 在畫面上顯示黃色中心點（回饋用）
+            const dotX = cx;
+            const dotY = sliderRy + sliderRh * 0.5;
+            ctx.beginPath();
+            ctx.arc(dotX, dotY, 8, 0, Math.PI * 2);
+            ctx.fillStyle = "rgba(250, 204, 21, 0.45)";
+            ctx.fill();
+            ctx.lineWidth = 2;
+            ctx.strokeStyle = "rgba(250, 204, 21, 0.95)";
+            ctx.stroke();
+          }
+
+          statusEl.className =
+            "mt-4 rounded-lg border p-3 text-sm " +
+            (ok
+              ? "border-lime-400/60 bg-lime-950/50 text-lime-200"
+              : "border-slate-700 bg-slate-900/80 text-slate-300");
+          statusEl.textContent =
+            (ok ? "已追蹤到物件！ " : "尚未追蹤到物件。 ") +
+            "主色：" +
+            trackedTarget.name +
+            "　" +
+            "音樂：" +
+            (musicEl.paused ? "停止" : "播放中") +
+            "　音量：" +
+            `${Math.round(musicEl.volume * 100)}%` +
+            "　平均 RGB：(" +
+            avg.r.toFixed(0) +
+            ", " +
+            avg.g.toFixed(0) +
+            ", " +
+            avg.b.toFixed(0) +
+            ")　距離：" +
+            dist.toFixed(1) +
+            "　符合像素：" +
+            matchCount;
+        }
+        requestAnimationFrame(loop);
+      }
+
+      document.getElementById("start").addEventListener("click", async () => {
+        const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" } });
+        video.srcObject = stream;
+        await video.play();
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        try {
+          await musicEl.play();
+          musicEl.pause();
+          musicEl.currentTime = 0;
+        } catch (_) {}
+        loop();
+      });
+    </script>
+  </body>
+</html>
